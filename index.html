@@ -578,6 +578,7 @@
   let activeProvider = localStorage.getItem('tb_provider') || "tm"; 
   let messages = [];
   let pollHandle = null;
+  let session = 0; // bumped for each new inbox so older requests are ignored
   let availableDomains = [];
 
   function getApiBase() {
@@ -701,10 +702,10 @@
       viewerContent.innerHTML = "";
       if(full.html && full.html.length > 0){
         const iframe = document.createElement('iframe');
+        // Email HTML is untrusted: no scripts, no access to this page's origin
+        iframe.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
+        iframe.srcdoc = '<base target="_blank">' + full.html.join(' ');
         viewerContent.appendChild(iframe);
-        iframe.contentWindow.document.open();
-        iframe.contentWindow.document.write(full.html.join(' '));
-        iframe.contentWindow.document.close();
       } else {
         const pre = document.createElement('pre');
         pre.textContent = full.text || "(empty message)";
@@ -725,42 +726,45 @@
 
   async function checkMail(){
     if(!token) return;
+    const mySession = session;
     statusText.textContent = "Checking...";
     try{
       const res = await fetch(`${getApiBase()}/messages`, {
         headers: { "Authorization": `Bearer ${token}` }
       });
+      if(mySession !== session) return;
       if(res.status === 401){
         startFresh();
         return;
       }
       if(!res.ok) throw new Error("fetch failed");
       const data = await res.json();
+      if(mySession !== session) return;
       const list = data["hydra:member"] || data.member || [];
       const knownIds = new Set(messages.map(m => m.id));
       const incoming = list.filter(m => !knownIds.has(m.id));
 
       if(incoming.length > 0){
-        incoming.forEach(m => {
-          messages.unshift({
+        messages.unshift(...incoming.map(m => ({
             id: m.id,
             from: m.from,
             subject: m.subject,
             time: new Date(m.createdAt).toLocaleString([], {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'}),
             read: false
-          });
-        });
+        })));
         renderMessages();
         showToast(incoming.length === 1 ? "1 new message arrived" : `${incoming.length} new messages`);
       }
       const now = new Date();
       statusText.textContent = `Last checked ${now.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}`;
     }catch(err){
+      if(mySession !== session) return;
       statusText.textContent = "Network error. Will retry.";
     }
   }
 
   async function startFresh(specificDomain = null){
+    const mySession = ++session;
     clearInterval(pollHandle);
     addressBox.textContent = "Generating...";
     statusText.textContent = "Setting up inbox...";
@@ -795,6 +799,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ address, password })
       });
+      if(mySession !== session) return;
       if(!createRes.ok) throw new Error("account creation failed");
 
       const tokenRes = await fetch(`${getApiBase()}/token`, {
@@ -804,6 +809,7 @@
       });
       if(!tokenRes.ok) throw new Error("token failed");
       const tokenData = await tokenRes.json();
+      if(mySession !== session) return;
       token = tokenData.token;
 
       localStorage.setItem('tb_address', address);
@@ -812,9 +818,10 @@
       localStorage.setItem('tb_provider', activeProvider);
 
       addressBox.textContent = address;
-      await checkMail();
       pollHandle = setInterval(checkMail, POLL_MS);
+      await checkMail();
     }catch(err){
+      if(mySession !== session) return;
       addressBox.textContent = "Error generating address";
       statusText.textContent = "Check connection and refresh";
     }
@@ -857,9 +864,9 @@
     }
     
     addressBox.textContent = address;
-    checkMail().then(() => {
-      if(!pollHandle) pollHandle = setInterval(checkMail, POLL_MS);
-    });
+    renderMessages();
+    pollHandle = setInterval(checkMail, POLL_MS);
+    checkMail();
   } else {
     startFresh();
   }
